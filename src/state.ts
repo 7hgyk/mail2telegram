@@ -18,6 +18,9 @@ export interface AccountStatus {
   folders: Record<string, FolderStatus>;
 }
 
+const SEEN_TTL_SECONDS = 7 * 24 * 60 * 60;
+const STATUS_TTL_SECONDS = 30 * 24 * 60 * 60;
+
 function folderKey(folder: string): string {
   return base64UrlEncode(folder);
 }
@@ -58,24 +61,83 @@ function parseCursor(value: unknown): Cursor | null {
   return { uid, uidValidity };
 }
 
+function parseStatus(value: unknown): AccountStatus | null {
+  if (typeof value !== 'object' || value === null) {
+    return null;
+  }
+  const record = value as Partial<AccountStatus>;
+  if (typeof record.email !== 'string' || typeof record.folders !== 'object' || record.folders === null) {
+    return null;
+  }
+  return {
+    email: record.email,
+    lastRunAt: typeof record.lastRunAt === 'string' ? record.lastRunAt : undefined,
+    lastError: typeof record.lastError === 'string' ? record.lastError : undefined,
+    folders: record.folders,
+  };
+}
+
+/**
+ * KV-backed state, with a per-invocation read-through cache.
+ *
+ * The key layout is unchanged, so an existing deployment keeps its cursors and
+ * nothing needs to be migrated.
+ *
+ * The cache exists because idle mode re-runs `pollFolder` after every IMAP IDLE
+ * event. A 40s window can poll the same folder several times, and each of those
+ * used to cost another KV read of the same unchanged cursor. Within one cron
+ * invocation that number is now one.
+ *
+ * The cache is per StateStore instance, and every scheduled run (and every HTTP
+ * request) constructs a fresh one, so a stale cursor can never survive into the
+ * next invocation. Writes go through the cache too, so a read after a write
+ * still sees the value this run just stored.
+ *
+ * Keys are deliberately kept separate per folder: `windowAll` polls folders
+ * concurrently, and merging them into one key would put several writes per
+ * second on the same key, which KV rejects with 429.
+ */
 export class StateStore {
+  private readonly cache = new Map<string, unknown>();
+
   constructor(private readonly kv: KVNamespace) {}
 
+  private async readJson<T>(key: string, parse: (value: unknown) => T): Promise<T> {
+    if (this.cache.has(key)) {
+      return this.cache.get(key) as T;
+    }
+    const raw = await this.kv.get(key, 'json');
+    const parsed = parse(raw);
+    this.cache.set(key, parsed);
+    return parsed;
+  }
+
   async getCursor(accountId: string, folder: string): Promise<Cursor | null> {
-    const value = await this.kv.get(cursorKey(accountId, folder), 'json');
-    return parseCursor(value);
+    return this.readJson(cursorKey(accountId, folder), parseCursor);
   }
 
   async setCursor(accountId: string, folder: string, cursor: Cursor): Promise<void> {
-    await this.kv.put(cursorKey(accountId, folder), JSON.stringify(cursor));
+    const key = cursorKey(accountId, folder);
+    const value: Cursor = { uid: cursor.uid, uidValidity: cursor.uidValidity };
+    this.cache.set(key, value);
+    await this.kv.put(key, JSON.stringify(value));
   }
 
   async isLoginNotified(accountId: string): Promise<boolean> {
-    return (await this.kv.get(loginKey(accountId))) !== null;
+    const key = loginKey(accountId);
+    if (this.cache.has(key)) {
+      return this.cache.get(key) === true;
+    }
+    const value = await this.kv.get(key);
+    const notified = value !== null;
+    this.cache.set(key, notified);
+    return notified;
   }
 
   async markLoginNotified(accountId: string): Promise<void> {
-    await this.kv.put(loginKey(accountId), new Date().toISOString());
+    const key = loginKey(accountId);
+    this.cache.set(key, true);
+    await this.kv.put(key, new Date().toISOString());
   }
 
   async isDuplicate(accountId: string, messageId: string | undefined): Promise<boolean> {
@@ -91,35 +153,24 @@ export class StateStore {
       return;
     }
     const hash = await sha256Hex(messageId);
-    await this.kv.put(seenKey(accountId, hash), '1', { expirationTtl: 7 * 24 * 60 * 60 });
+    await this.kv.put(seenKey(accountId, hash), '1', { expirationTtl: SEEN_TTL_SECONDS });
   }
 
   async getStatus(accountId: string): Promise<AccountStatus | null> {
-    const value = await this.kv.get(statusKey(accountId), 'json');
-    if (typeof value !== 'object' || value === null) {
-      return null;
-    }
-    const record = value as Partial<AccountStatus>;
-    if (typeof record.email !== 'string' || typeof record.folders !== 'object' || record.folders === null) {
-      return null;
-    }
-    return {
-      email: record.email,
-      lastRunAt: typeof record.lastRunAt === 'string' ? record.lastRunAt : undefined,
-      lastError: typeof record.lastError === 'string' ? record.lastError : undefined,
-      folders: record.folders,
-    };
+    return this.readJson(statusKey(accountId), parseStatus);
   }
 
   async setStatus(accountId: string, status: AccountStatus): Promise<void> {
+    const key = statusKey(accountId);
     const safeStatus: AccountStatus = {
       email: status.email,
       lastRunAt: status.lastRunAt,
       lastError: status.lastError ? status.lastError.slice(0, 1000) : undefined,
       folders: status.folders,
     };
-    await this.kv.put(statusKey(accountId), JSON.stringify(safeStatus), {
-      expirationTtl: 30 * 24 * 60 * 60,
+    this.cache.set(key, safeStatus);
+    await this.kv.put(key, JSON.stringify(safeStatus), {
+      expirationTtl: STATUS_TTL_SECONDS,
     });
   }
 }

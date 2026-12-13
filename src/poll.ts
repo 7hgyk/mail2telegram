@@ -298,8 +298,15 @@ export async function pollFolder(
     summary.newMessages += 1;
     await processMessage(client, uid, context);
     summary.lastUid = uid;
+  }
+
+  // Persist the cursor once per batch instead of once per message. Writing the
+  // same key on every iteration both burns write quota and collides with KV's
+  // 1-write-per-second limit for a single key. Duplicate protection already
+  // covers the replay window if this run dies before the cursor lands.
+  if (batch.length > 0) {
     await store.setCursor(mailbox.id, folder.name, {
-      uid,
+      uid: summary.lastUid,
       uidValidity: selection.uidValidity,
     });
   }

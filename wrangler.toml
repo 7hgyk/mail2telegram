@@ -3,8 +3,19 @@ main = "src/index.ts"
 compatibility_date = "2025-01-01"
 workers_dev = true
 
-# Scheduled IMAP polling. Cron triggers have a minimum granularity of one minute.
-# Change to "*/5 * * * *" if you have many mailboxes or a provider that throttles logins.
+# Scheduled IMAP polling. One minute is deliberate: the idle window
+# (IDLE_WINDOW_SECONDS, default 40s) has to tile back to back inside the cron
+# interval, so the gap between windows stays small and mail is forwarded within
+# seconds of the IMAP server pushing EXISTS.
+#
+# Slowing this down trades latency for KV quota and is the wrong knob when you
+# run idle mode: a 5-minute tick means up to 5 minutes of dead air between
+# windows, regardless of what IDLE would have delivered.
+#
+# Free-plan KV allowances (per day, reset 00:00 UTC):
+#   reads 100,000 / writes 1,000 / deletes 1,000 / lists 1,000
+# Writes are the tight one. Every forwarded message costs one seen-marker put
+# plus one cursor put, so stay under a few hundred messages a day.
 [triggers]
 crons = ["* * * * *"]
 
