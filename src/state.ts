@@ -97,6 +97,23 @@ function parseStatus(value: unknown): AccountStatus | null {
  * concurrently, and merging them into one key would put several writes per
  * second on the same key, which KV rejects with 429.
  */
+
+/**
+ * True when the parts of the account status that readers can observe actually
+ * changed. lastRunAt is excluded on purpose: it moves on every invocation, and
+ * refreshing it every minute turns a persistent error into one KV write per
+ * run (1440 writes a day per broken mailbox).
+ */
+export function statusChanged(previous: AccountStatus | null, next: AccountStatus): boolean {
+  if (!previous) {
+    return true;
+  }
+  if (Boolean(previous.lastError) !== Boolean(next.lastError)) {
+    return true;
+  }
+  return JSON.stringify(previous.folders) !== JSON.stringify(next.folders);
+}
+
 export class StateStore {
   private readonly cache = new Map<string, unknown>();
 

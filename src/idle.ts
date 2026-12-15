@@ -8,7 +8,7 @@ import {
   type FolderSummary,
   type MailboxSummary,
 } from './poll';
-import { StateStore, type AccountStatus } from './state';
+import { StateStore, statusChanged, type AccountStatus } from './state';
 import {
   makeSenderOptions,
   sendTelegramText,
@@ -234,17 +234,13 @@ async function idleAccount(
     lastRunAt: now.toISOString(),
     folders: { ...(previous?.folders ?? {}) },
   };
-  let dirty = false;
-
   const discovery = clientFor(mailbox, config, Date.now() + DISCOVERY_BUDGET_MS);
   let folders: FolderInfo[] = [];
 
   try {
     await discovery.connect();
     await discovery.login(mailbox.email, mailbox.password);
-    if (await sendLoginNotification(config, mailbox, store, sender)) {
-      dirty = true;
-    }
+    await sendLoginNotification(config, mailbox, store, sender);
     folders = resolveFolders(mailbox, await discovery.list());
   } catch (error) {
     const message = telegramErrorForLog(error, config.telegramToken);
@@ -254,7 +250,9 @@ async function idleAccount(
       JSON.stringify({ event: 'idle-discovery-failed', mailbox: mailbox.email, error: message }),
     );
     await discovery.close();
-    await persistStatus(store, mailbox, status);
+    if (statusChanged(previous, status)) {
+      await persistStatus(store, mailbox, status);
+    }
     return summary;
   }
   await discovery.close();
@@ -287,12 +285,8 @@ async function idleAccount(
       uidValidity: folderSummary.uidValidity,
       ...(folderSummary.forwarded > 0 ? { lastForwardedAt: new Date().toISOString() } : {}),
     };
-    if (folderSummary.forwarded > 0) {
-      dirty = true;
-    }
     if (folderSummary.error) {
       status.lastError = folderSummary.error;
-      dirty = true;
     }
     console.log(
       JSON.stringify({
@@ -307,13 +301,10 @@ async function idleAccount(
     );
   }
 
-  if (!status.lastError && previous?.lastError) {
-    dirty = true;
-  }
   const stale =
     !previous?.lastRunAt ||
     now.getTime() - Date.parse(previous.lastRunAt) > 60 * 60 * 1000;
-  if (dirty || stale) {
+  if (statusChanged(previous, status) || stale) {
     await persistStatus(store, mailbox, status);
   }
 

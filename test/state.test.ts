@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { StateStore } from '../src/state';
+import { StateStore, statusChanged } from '../src/state';
 import { FakeKV } from './helpers/fake-kv';
 
 describe('StateStore', () => {
@@ -43,5 +43,21 @@ describe('StateStore', () => {
     const status = await store.getStatus('a@example.com');
     expect(status?.email).toBe('a@example.com');
     expect(status?.folders.INBOX).toEqual({ uid: 5, uidValidity: 1 });
+  });
+
+  it('ignores lastRunAt-only changes when deciding to rewrite status', () => {
+    const base = {
+      email: 'a@example.com',
+      lastRunAt: '2026-12-15T00:00:00.000Z',
+      folders: { INBOX: { uid: 3, uidValidity: 1 } },
+    };
+    const later = { ...base, lastRunAt: '2026-12-15T00:01:00.000Z' };
+    expect(statusChanged(base, later)).toBe(false);
+    expect(statusChanged(null, later)).toBe(true);
+    expect(statusChanged(base, { ...later, lastError: 'boom' })).toBe(true);
+    expect(statusChanged({ ...base, lastError: 'boom' }, { ...later, lastError: 'boom' })).toBe(false);
+    expect(
+      statusChanged(base, { ...later, folders: { INBOX: { uid: 4, uidValidity: 1 } } }),
+    ).toBe(true);
   });
 });

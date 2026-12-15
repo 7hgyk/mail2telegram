@@ -6,7 +6,7 @@ import {
   type FolderInfo,
 } from './imap/parser';
 import { detectForwarding, parseHeaderBlock, parseRawEmail, type ParsedMail } from './mail';
-import { StateStore, type AccountStatus } from './state';
+import { StateStore, statusChanged, type AccountStatus } from './state';
 import { sendTelegramText, telegramErrorForLog, type TelegramSenderOptions } from './telegram';
 import { extractVerificationCode } from './verification';
 import { pushSyncClipboardText } from './webdav';
@@ -360,8 +360,6 @@ async function pollMailbox(
     lastRunAt: now.toISOString(),
     folders: { ...(previousStatus?.folders ?? {}) },
   };
-  let dirty = false;
-
   const client = new ImapClient({
     host: mailbox.host,
     port: mailbox.port,
@@ -378,7 +376,6 @@ async function pollMailbox(
       try {
         await sendTelegramText(sender, config.chatId, buildLoginMessage(config, mailbox));
         await store.markLoginNotified(mailbox.id);
-        dirty = true;
       } catch (error) {
         console.error(
           JSON.stringify({
@@ -401,9 +398,6 @@ async function pollMailbox(
           ? { lastForwardedAt: now.toISOString() }
           : {}),
       };
-      if (folderSummary.forwarded > 0) {
-        dirty = true;
-      }
       if (folderSummary.remaining > 0) {
         console.warn(
           JSON.stringify({
@@ -429,7 +423,6 @@ async function pollMailbox(
     const message = telegramErrorForLog(error, config.telegramToken);
     summary.error = message;
     status.lastError = message;
-    dirty = true;
     console.error(
       JSON.stringify({ event: 'mailbox-poll-failed', mailbox: mailbox.email, error: message }),
     );
@@ -437,14 +430,10 @@ async function pollMailbox(
     await client.logout();
   }
 
-  if (!status.lastError && previousStatus?.lastError) {
-    dirty = true;
-  }
-
   const staleStatus =
     !previousStatus?.lastRunAt ||
     now.getTime() - Date.parse(previousStatus.lastRunAt) > STATUS_REFRESH_MS;
-  if (dirty || staleStatus) {
+  if (statusChanged(previousStatus, status) || staleStatus) {
     try {
       await store.setStatus(mailbox.id, status);
     } catch (error) {
