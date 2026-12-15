@@ -139,6 +139,9 @@ export function statusChanged(previous: AccountStatus | null, next: AccountStatu
   if (Boolean(previous.lastError) !== Boolean(next.lastError)) {
     return true;
   }
+  if ((previous.errorSince ?? '') !== (next.errorSince ?? '')) {
+    return true;
+  }
   return JSON.stringify(previous.folders) !== JSON.stringify(next.folders);
 }
 
