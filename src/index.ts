@@ -275,6 +275,17 @@ async function handlePutSettings(request: Request, env: Env): Promise<Response> 
     return json({ error: errorMessage(error) }, 500);
   }
 
+  // Saving settings is the user saying "I fixed it" — clear any auto-disable
+  // markers so those mailboxes start being polled again.
+  try {
+    const store = new StateStore(env.MAIL2TG_KV);
+    for (const mailbox of merged.mailboxes) {
+      await store.enableMailbox(mailbox.email.toLowerCase());
+    }
+  } catch (error) {
+    console.error(JSON.stringify({ event: 'mailbox-reenable-failed', error: errorMessage(error) }));
+  }
+
   return json({ ok: true });
 }
 

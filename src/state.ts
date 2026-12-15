@@ -15,7 +15,14 @@ export interface AccountStatus {
   email: string;
   lastRunAt?: string;
   lastError?: string;
+  /** Set when lastError first appeared; used to decide when a mailbox is offline. */
+  errorSince?: string;
   folders: Record<string, FolderStatus>;
+}
+
+export interface DisabledMailbox {
+  at: string;
+  reason: string;
 }
 
 const SEEN_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -39,6 +46,26 @@ function loginKey(accountId: string): string {
 
 function seenKey(accountId: string, messageIdHash: string): string {
   return `seen:${accountId}:${messageIdHash}`;
+}
+
+const DISABLED_KEY = 'disabled:v1';
+
+function parseDisabled(value: unknown): Record<string, DisabledMailbox> {
+  const out: Record<string, DisabledMailbox> = {};
+  if (typeof value !== 'object' || value === null) {
+    return out;
+  }
+  for (const [accountId, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof raw !== 'object' || raw === null) {
+      continue;
+    }
+    const record = raw as Record<string, unknown>;
+    if (typeof record.at !== 'string' || typeof record.reason !== 'string') {
+      continue;
+    }
+    out[accountId] = { at: record.at, reason: record.reason };
+  }
+  return out;
 }
 
 function parseCursor(value: unknown): Cursor | null {
@@ -73,6 +100,7 @@ function parseStatus(value: unknown): AccountStatus | null {
     email: record.email,
     lastRunAt: typeof record.lastRunAt === 'string' ? record.lastRunAt : undefined,
     lastError: typeof record.lastError === 'string' ? record.lastError : undefined,
+    errorSince: typeof record.errorSince === 'string' ? record.errorSince : undefined,
     folders: record.folders,
   };
 }
@@ -189,5 +217,34 @@ export class StateStore {
     await this.kv.put(key, JSON.stringify(safeStatus), {
       expirationTtl: STATUS_TTL_SECONDS,
     });
+  }
+  async getDisabled(): Promise<Record<string, DisabledMailbox>> {
+    return this.readJson(DISABLED_KEY, parseDisabled);
+  }
+
+  async isDisabled(accountId: string): Promise<boolean> {
+    const disabled = await this.getDisabled();
+    return Object.prototype.hasOwnProperty.call(disabled, accountId);
+  }
+
+  async disableMailbox(accountId: string, reason: string): Promise<void> {
+    const disabled = await this.getDisabled();
+    const next: Record<string, DisabledMailbox> = {
+      ...disabled,
+      [accountId]: { at: new Date().toISOString(), reason: reason.slice(0, 300) },
+    };
+    this.cache.set(DISABLED_KEY, next);
+    await this.kv.put(DISABLED_KEY, JSON.stringify(next));
+  }
+
+  async enableMailbox(accountId: string): Promise<void> {
+    const disabled = await this.getDisabled();
+    if (!Object.prototype.hasOwnProperty.call(disabled, accountId)) {
+      return;
+    }
+    const next = { ...disabled };
+    delete next[accountId];
+    this.cache.set(DISABLED_KEY, next);
+    await this.kv.put(DISABLED_KEY, JSON.stringify(next));
   }
 }

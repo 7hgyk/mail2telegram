@@ -3,6 +3,7 @@ import { ImapClient } from './imap/client';
 import type { FolderInfo } from './imap/parser';
 import {
   buildLoginMessage,
+  handleMailboxFailure,
   pollFolder,
   resolveFolders,
   type FolderSummary,
@@ -250,6 +251,7 @@ async function idleAccount(
       JSON.stringify({ event: 'idle-discovery-failed', mailbox: mailbox.email, error: message }),
     );
     await discovery.close();
+    await handleMailboxFailure(config, mailbox, status, previous, store, sender, now);
     if (statusChanged(previous, status)) {
       await persistStatus(store, mailbox, status);
     }
@@ -301,6 +303,8 @@ async function idleAccount(
     );
   }
 
+  await handleMailboxFailure(config, mailbox, status, previous, store, sender, now);
+
   const stale =
     !previous?.lastRunAt ||
     now.getTime() - Date.parse(previous.lastRunAt) > 60 * 60 * 1000;
@@ -337,8 +341,10 @@ async function windowAll(
   const store = new StateStore(env.MAIL2TG_KV);
   const sender = makeSenderOptions(config.telegramToken, config.chatId, config.dryRun);
 
-  const tasks = config.mailboxes.map(
-    (mailbox) => async (): Promise<MailboxSummary> => {
+  const disabled = await store.getDisabled();
+  const tasks = config.mailboxes
+    .filter((mailbox) => !disabled[mailbox.id])
+    .map((mailbox) => async (): Promise<MailboxSummary> => {
       try {
         return await idleAccount(config, mailbox, store, sender, options, now);
       } catch (error) {

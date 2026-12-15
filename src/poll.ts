@@ -19,6 +19,7 @@ import {
 
 const ACCOUNT_TIME_BUDGET_MS = 60_000;
 const STATUS_REFRESH_MS = 60 * 60 * 1000;
+export const OFFLINE_DISABLE_MS = 5 * 60 * 1000;
 
 export interface PollDeps {
   /** Test-only: allows the integration test to connect to a local fake IMAP server. */
@@ -86,6 +87,70 @@ function languageStrings(language: AppConfig['language']) {
     login: (email: string) => `成功登录邮箱 ${email}`,
     tooLarge: (size: string) => `邮件大小 ${size}，超过 MAX_EMAIL_BYTES 限制，未转发正文。`,
   };
+}
+
+function buildOfflineMessage(config: AppConfig, mailbox: Mailbox, error: string): string {
+  const minutes = Math.round(OFFLINE_DISABLE_MS / 60000);
+  if (config.language === 'English') {
+    return (
+      `<b>Mailbox offline: ${escapeHtml(mailbox.email)}</b>\n` +
+      `No connection for ${minutes} minutes, so polling has been disabled automatically.\n` +
+      `<b>Last error:</b> ${escapeHtml(error)}`
+    );
+  }
+  return (
+    `<b>邮箱离线：${escapeHtml(mailbox.email)}</b>\n` +
+    `已连续 ${minutes} 分钟连接失败，已自动禁用该邮箱，不再轮询。\n` +
+    `<b>最后错误：</b>${escapeHtml(error)}`
+  );
+}
+
+/**
+ * Records how long the mailbox has been failing and, once it has been offline
+ * for OFFLINE_DISABLE_MS, sends one Telegram notice and disables the mailbox so
+ * the next runs stop touching it (no more timeouts, reads or status writes).
+ */
+export async function handleMailboxFailure(
+  config: AppConfig,
+  mailbox: Mailbox,
+  status: AccountStatus,
+  previous: AccountStatus | null,
+  store: StateStore,
+  sender: TelegramSenderOptions,
+  now: Date,
+): Promise<boolean> {
+  if (!status.lastError) {
+    return false;
+  }
+  if (!status.errorSince) {
+    status.errorSince =
+      previous?.lastError && previous.errorSince ? previous.errorSince : now.toISOString();
+  }
+  const since = Date.parse(status.errorSince);
+  if (!Number.isFinite(since) || now.getTime() - since < OFFLINE_DISABLE_MS) {
+    return false;
+  }
+  try {
+    await sendTelegramText(sender, config.chatId, buildOfflineMessage(config, mailbox, status.lastError));
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: 'offline-notice-failed',
+        mailbox: mailbox.email,
+        error: telegramErrorForLog(error, config.telegramToken),
+      }),
+    );
+  }
+  await store.disableMailbox(mailbox.id, status.lastError);
+  console.log(
+    JSON.stringify({
+      event: 'mailbox-auto-disabled',
+      mailbox: mailbox.email,
+      error: status.lastError,
+      offlineSince: status.errorSince,
+    }),
+  );
+  return true;
 }
 
 export function buildLoginMessage(config: AppConfig, mailbox: Mailbox): string {
@@ -430,6 +495,8 @@ async function pollMailbox(
     await client.logout();
   }
 
+  await handleMailboxFailure(config, mailbox, status, previousStatus, store, sender, now);
+
   const staleStatus =
     !previousStatus?.lastRunAt ||
     now.getTime() - Date.parse(previousStatus.lastRunAt) > STATUS_REFRESH_MS;
@@ -474,8 +541,12 @@ export async function pollAll(
     dryRun: config.dryRun,
   };
 
+  const disabled = await store.getDisabled();
   const mailboxes: MailboxSummary[] = [];
   for (const mailbox of config.mailboxes) {
+    if (disabled[mailbox.id]) {
+      continue;
+    }
     try {
       mailboxes.push(await pollMailbox(config, mailbox, store, sender, now, deps));
     } catch (error) {
