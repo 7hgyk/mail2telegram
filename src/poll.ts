@@ -6,7 +6,12 @@ import {
   type FolderInfo,
 } from './imap/parser';
 import { detectForwarding, parseHeaderBlock, parseRawEmail, type ParsedMail } from './mail';
-import { StateStore, statusChanged, type AccountStatus } from './state';
+import {
+  StateStore,
+  isDisabledRetryDue,
+  statusChanged,
+  type AccountStatus,
+} from './state';
 import { sendTelegramText, telegramErrorForLog, type TelegramSenderOptions } from './telegram';
 import { extractVerificationCode } from './verification';
 import { pushSyncClipboardText } from './webdav';
@@ -20,6 +25,27 @@ import {
 const ACCOUNT_TIME_BUDGET_MS = 60_000;
 const STATUS_REFRESH_MS = 60 * 60 * 1000;
 export const OFFLINE_DISABLE_MS = 5 * 60 * 1000;
+
+/**
+ * A disabled mailbox gets one probe window per day. If that window shows any
+ * connection/folder error it stays disabled and the next probe is pushed out
+ * another 24h; if it comes back clean the disable marker is removed.
+ */
+export async function settleMailboxProbe(
+  store: StateStore,
+  mailbox: Mailbox,
+  summary: MailboxSummary,
+): Promise<void> {
+  const failedFolder = summary.folders.find((folder) => folder.error);
+  const failure = summary.error ?? failedFolder?.error;
+  if (failure) {
+    await store.disableMailbox(mailbox.id, failure);
+    console.log(JSON.stringify({ event: 'mailbox-retry-failed', mailbox: mailbox.email, error: failure }));
+    return;
+  }
+  await store.enableMailbox(mailbox.id);
+  console.log(JSON.stringify({ event: 'mailbox-retry-recovered', mailbox: mailbox.email }));
+}
 
 export interface PollDeps {
   /** Test-only: allows the integration test to connect to a local fake IMAP server. */
@@ -417,6 +443,7 @@ async function pollMailbox(
   sender: TelegramSenderOptions,
   now: Date,
   deps: PollDeps,
+  probing = false,
 ): Promise<MailboxSummary> {
   const summary: MailboxSummary = { email: mailbox.email, folders: [] };
   const previousStatus = await store.getStatus(mailbox.id);
@@ -495,7 +522,9 @@ async function pollMailbox(
     await client.logout();
   }
 
-  await handleMailboxFailure(config, mailbox, status, previousStatus, store, sender, now);
+  if (!probing) {
+    await handleMailboxFailure(config, mailbox, status, previousStatus, store, sender, now);
+  }
 
   const staleStatus =
     !previousStatus?.lastRunAt ||
@@ -544,17 +573,27 @@ export async function pollAll(
   const disabled = await store.getDisabled();
   const mailboxes: MailboxSummary[] = [];
   for (const mailbox of config.mailboxes) {
-    if (disabled[mailbox.id]) {
+    const record = disabled[mailbox.id];
+    if (record && !isDisabledRetryDue(record, now)) {
       continue;
     }
+    const probing = Boolean(record);
     try {
-      mailboxes.push(await pollMailbox(config, mailbox, store, sender, now, deps));
+      const summary = await pollMailbox(config, mailbox, store, sender, now, deps, probing);
+      if (probing) {
+        await settleMailboxProbe(store, mailbox, summary);
+      }
+      mailboxes.push(summary);
     } catch (error) {
       const message = telegramErrorForLog(error, config.telegramToken);
       console.error(
         JSON.stringify({ event: 'mailbox-poll-crashed', mailbox: mailbox.email, error: message }),
       );
-      mailboxes.push({ email: mailbox.email, folders: [], error: message });
+      const summary = { email: mailbox.email, folders: [], error: message };
+      if (probing) {
+        await settleMailboxProbe(store, mailbox, summary);
+      }
+      mailboxes.push(summary);
     }
   }
 

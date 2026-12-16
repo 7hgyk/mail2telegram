@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppConfig, Mailbox } from '../src/env';
-import { OFFLINE_DISABLE_MS, handleMailboxFailure } from '../src/poll';
+import { OFFLINE_DISABLE_MS, handleMailboxFailure, settleMailboxProbe } from '../src/poll';
 import { StateStore, type AccountStatus } from '../src/state';
 import { FakeKV } from './helpers/fake-kv';
 
@@ -99,6 +99,32 @@ describe('mailbox offline handling', () => {
     await store.disableMailbox(mailbox.id, 'boom');
     expect(await store.isDisabled(mailbox.id)).toBe(true);
     await store.enableMailbox(mailbox.id);
+    expect(await store.isDisabled(mailbox.id)).toBe(false);
+  });
+
+  it('re-disables a probed mailbox that still fails and enables one that recovers', async () => {
+    const store = new StateStore(new FakeKV() as unknown as KVNamespace);
+    await store.disableMailbox(mailbox.id, 'Connection queue full', new Date('2026-12-16T03:49:05Z'));
+
+    await settleMailboxProbe(store, mailbox, { email: mailbox.email, folders: [], error: 'still down' });
+    expect(await store.isDisabled(mailbox.id)).toBe(true);
+    expect((await store.getDisabled())[mailbox.id]!.retryAt).toBeTruthy();
+
+    await settleMailboxProbe(store, mailbox, {
+      email: mailbox.email,
+      folders: [
+        {
+          name: 'INBOX',
+          isJunk: false,
+          newMessages: 0,
+          forwarded: 0,
+          skipped: 0,
+          lastUid: 12,
+          uidValidity: 34,
+          remaining: 0,
+        },
+      ],
+    });
     expect(await store.isDisabled(mailbox.id)).toBe(false);
   });
 });

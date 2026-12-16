@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { StateStore, statusChanged } from '../src/state';
+import { StateStore, isDisabledRetryDue, statusChanged } from '../src/state';
 import { FakeKV } from './helpers/fake-kv';
 
 describe('StateStore', () => {
@@ -76,5 +76,24 @@ describe('StateStore', () => {
     const status = await store.getStatus('a@example.com');
     expect(status?.errorSince).toBe('2026-12-16T02:55:00.000Z');
     expect(status?.lastError).toBe('IMAP connection closed unexpectedly');
+  });
+
+  it('schedules a daily retry for disabled mailboxes', async () => {
+    const kv = new FakeKV();
+    const store = new StateStore(kv as unknown as KVNamespace);
+    const t0 = new Date('2026-12-16T03:49:05.000Z');
+
+    await store.disableMailbox('a@example.com', 'Connection queue full', t0);
+    const record = (await store.getDisabled())['a@example.com']!;
+
+    expect(record.retryAt).toBe('2026-12-17T03:49:05.000Z');
+    expect(isDisabledRetryDue(record, new Date(t0.getTime() + 23 * 3600 * 1000))).toBe(false);
+    expect(isDisabledRetryDue(record, new Date(t0.getTime() + 24 * 3600 * 1000))).toBe(true);
+  });
+
+  it('falls back to at + 24h for a disabled record without retryAt', () => {
+    const legacy = { at: '2026-12-16T03:49:05.000Z', reason: 'boom' };
+    expect(isDisabledRetryDue(legacy, new Date('2026-12-17T03:00:00Z'))).toBe(false);
+    expect(isDisabledRetryDue(legacy, new Date('2026-12-17T03:49:05Z'))).toBe(true);
   });
 });

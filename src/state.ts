@@ -23,6 +23,25 @@ export interface AccountStatus {
 export interface DisabledMailbox {
   at: string;
   reason: string;
+  /** When the mailbox may be probed again (one attempt, then re-disabled on failure). */
+  retryAt?: string;
+}
+
+export const MAILBOX_RETRY_MS = 24 * 60 * 60 * 1000;
+
+export function disabledRetryAt(record: DisabledMailbox): number {
+  if (record.retryAt) {
+    const retry = Date.parse(record.retryAt);
+    if (Number.isFinite(retry)) {
+      return retry;
+    }
+  }
+  const at = Date.parse(record.at);
+  return Number.isFinite(at) ? at + MAILBOX_RETRY_MS : 0;
+}
+
+export function isDisabledRetryDue(record: DisabledMailbox, now: Date): boolean {
+  return now.getTime() >= disabledRetryAt(record);
 }
 
 const SEEN_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -63,7 +82,11 @@ function parseDisabled(value: unknown): Record<string, DisabledMailbox> {
     if (typeof record.at !== 'string' || typeof record.reason !== 'string') {
       continue;
     }
-    out[accountId] = { at: record.at, reason: record.reason };
+    out[accountId] = {
+      at: record.at,
+      reason: record.reason,
+      ...(typeof record.retryAt === 'string' ? { retryAt: record.retryAt } : {}),
+    };
   }
   return out;
 }
@@ -231,24 +254,48 @@ export class StateStore {
     return Object.prototype.hasOwnProperty.call(disabled, accountId);
   }
 
-  async disableMailbox(accountId: string, reason: string): Promise<void> {
-    const disabled = await this.getDisabled();
-    const next: Record<string, DisabledMailbox> = {
-      ...disabled,
-      [accountId]: { at: new Date().toISOString(), reason: reason.slice(0, 300) },
-    };
-    this.cache.set(DISABLED_KEY, next);
-    await this.kv.put(DISABLED_KEY, JSON.stringify(next));
+  /**
+   * Disable/enable are read-modify-write on one shared key. Folders and
+   * mailboxes run concurrently inside a window, so chain the mutations to
+   * avoid two disables racing and losing one entry.
+   */
+  private disabledChain: Promise<void> = Promise.resolve();
+
+  private withDisabledLock<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.disabledChain.then(task, task);
+    this.disabledChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async disableMailbox(accountId: string, reason: string, now: Date = new Date()): Promise<void> {
+    await this.withDisabledLock(async () => {
+      const disabled = await this.getDisabled();
+      const next: Record<string, DisabledMailbox> = {
+        ...disabled,
+        [accountId]: {
+          at: now.toISOString(),
+          reason: reason.slice(0, 300),
+          retryAt: new Date(now.getTime() + MAILBOX_RETRY_MS).toISOString(),
+        },
+      };
+      this.cache.set(DISABLED_KEY, next);
+      await this.kv.put(DISABLED_KEY, JSON.stringify(next));
+    });
   }
 
   async enableMailbox(accountId: string): Promise<void> {
-    const disabled = await this.getDisabled();
-    if (!Object.prototype.hasOwnProperty.call(disabled, accountId)) {
-      return;
-    }
-    const next = { ...disabled };
-    delete next[accountId];
-    this.cache.set(DISABLED_KEY, next);
-    await this.kv.put(DISABLED_KEY, JSON.stringify(next));
+    await this.withDisabledLock(async () => {
+      const disabled = await this.getDisabled();
+      if (!Object.prototype.hasOwnProperty.call(disabled, accountId)) {
+        return;
+      }
+      const next = { ...disabled };
+      delete next[accountId];
+      this.cache.set(DISABLED_KEY, next);
+      await this.kv.put(DISABLED_KEY, JSON.stringify(next));
+    });
   }
 }

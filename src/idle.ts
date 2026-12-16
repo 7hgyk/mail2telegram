@@ -6,10 +6,16 @@ import {
   handleMailboxFailure,
   pollFolder,
   resolveFolders,
+  settleMailboxProbe,
   type FolderSummary,
   type MailboxSummary,
 } from './poll';
-import { StateStore, statusChanged, type AccountStatus } from './state';
+import {
+  StateStore,
+  isDisabledRetryDue,
+  statusChanged,
+  type AccountStatus,
+} from './state';
 import {
   makeSenderOptions,
   sendTelegramText,
@@ -144,6 +150,7 @@ async function watchFolder(
   store: StateStore,
   sender: TelegramSenderOptions,
   options: WindowOptions,
+  reusable?: ImapClient,
 ): Promise<FolderSummary> {
   const summary: FolderSummary = {
     name: folder.name,
@@ -156,16 +163,16 @@ async function watchFolder(
     remaining: 0,
   };
 
-  const client = clientFor(
-    mailbox,
-    config,
-    Date.now() + options.windowMs + POST_WINDOW_BUDGET_MS,
-  );
+  const client =
+    reusable ??
+    clientFor(mailbox, config, Date.now() + options.windowMs + POST_WINDOW_BUDGET_MS);
   let useIdle = false;
 
   try {
-    await client.connect();
-    await client.login(mailbox.email, mailbox.password);
+    if (!reusable) {
+      await client.connect();
+      await client.login(mailbox.email, mailbox.password);
+    }
     mergeSummary(summary, await pollFolder(client, mailbox, folder, config, sender, store));
 
     const endAt = Date.now() + options.windowMs;
@@ -227,6 +234,7 @@ async function idleAccount(
   sender: TelegramSenderOptions,
   options: WindowOptions,
   now: Date,
+  probing = false,
 ): Promise<MailboxSummary> {
   const summary: MailboxSummary = { email: mailbox.email, folders: [] };
   const previous = await store.getStatus(mailbox.id);
@@ -235,7 +243,11 @@ async function idleAccount(
     lastRunAt: now.toISOString(),
     folders: { ...(previous?.folders ?? {}) },
   };
-  const discovery = clientFor(mailbox, config, Date.now() + DISCOVERY_BUDGET_MS);
+  const discovery = clientFor(
+    mailbox,
+    config,
+    Date.now() + Math.max(DISCOVERY_BUDGET_MS, options.windowMs + POST_WINDOW_BUDGET_MS),
+  );
   let folders: FolderInfo[] = [];
 
   try {
@@ -251,18 +263,31 @@ async function idleAccount(
       JSON.stringify({ event: 'idle-discovery-failed', mailbox: mailbox.email, error: message }),
     );
     await discovery.close();
-    await handleMailboxFailure(config, mailbox, status, previous, store, sender, now);
+    if (!probing) {
+      await handleMailboxFailure(config, mailbox, status, previous, store, sender, now);
+    }
     if (statusChanged(previous, status)) {
       await persistStatus(store, mailbox, status);
     }
     return summary;
   }
-  await discovery.close();
+
+  // Reuse the discovery connection for the first folder instead of closing it
+  // and opening a fresh TCP+TLS+login for the same mailbox in the same window.
+  let reusable: ImapClient | null = discovery;
+  if (folders.length === 0) {
+    await discovery.close();
+    reusable = null;
+  }
 
   const tasks = folders.map(
-    (folder) => async (): Promise<FolderSummary> => {
+    (folder, index) => async (): Promise<FolderSummary> => {
+      const existing = index === 0 ? reusable ?? undefined : undefined;
+      if (index === 0) {
+        reusable = null;
+      }
       try {
-        return await watchFolder(config, mailbox, folder, store, sender, options);
+        return await watchFolder(config, mailbox, folder, store, sender, options, existing);
       } catch (error) {
         return {
           name: folder.name,
@@ -303,7 +328,9 @@ async function idleAccount(
     );
   }
 
-  await handleMailboxFailure(config, mailbox, status, previous, store, sender, now);
+  if (!probing) {
+    await handleMailboxFailure(config, mailbox, status, previous, store, sender, now);
+  }
 
   const stale =
     !previous?.lastRunAt ||
