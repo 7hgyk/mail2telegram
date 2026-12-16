@@ -60,4 +60,21 @@ describe('StateStore', () => {
       statusChanged(base, { ...later, folders: { INBOX: { uid: 4, uidValidity: 1 } } }),
     ).toBe(true);
   });
+
+  it('persists errorSince through setStatus', async () => {
+    const kv = new FakeKV();
+    const store = new StateStore(kv as unknown as KVNamespace);
+
+    await store.setStatus('a@example.com', {
+      email: 'a@example.com',
+      lastRunAt: '2026-12-16T03:00:00.000Z',
+      lastError: 'IMAP connection closed unexpectedly',
+      errorSince: '2026-12-16T02:55:00.000Z',
+      folders: { INBOX: { uid: 0, uidValidity: 0 } },
+    });
+
+    const status = await store.getStatus('a@example.com');
+    expect(status?.errorSince).toBe('2026-12-16T02:55:00.000Z');
+    expect(status?.lastError).toBe('IMAP connection closed unexpectedly');
+  });
 });

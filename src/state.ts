@@ -214,6 +214,7 @@ export class StateStore {
       email: status.email,
       lastRunAt: status.lastRunAt,
       lastError: status.lastError ? status.lastError.slice(0, 1000) : undefined,
+      errorSince: status.errorSince,
       folders: status.folders,
     };
     this.cache.set(key, safeStatus);
