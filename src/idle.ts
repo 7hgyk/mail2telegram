@@ -30,12 +30,15 @@ const FALLBACK_POLL_INTERVAL_MS = 20_000;
 
 export interface IdleOptions {
   windowMs?: number;
+  /** Test-only escape hatch, mirrors PollDeps.allowPrivateRemote. */
+  allowPrivateRemote?: boolean;
 }
 
 export interface WindowOptions {
   mode: 'idle' | 'poll';
   windowMs: number;
   intervalMs: number;
+  allowPrivateRemote?: boolean;
 }
 
 export interface WindowSummary {
@@ -91,12 +94,14 @@ function clientFor(
   mailbox: Mailbox,
   config: AppConfig,
   deadline: number,
+  allowPrivateRemote = false,
 ): ImapClient {
   return new ImapClient({
     host: mailbox.host,
     port: mailbox.port,
     deadline,
     maxLiteralBytes: Math.min(config.maxEmailBytes + 2 * 1024 * 1024, 32 * 1024 * 1024),
+    allowPrivateRemote,
   });
 }
 
@@ -165,7 +170,12 @@ async function watchFolder(
 
   const client =
     reusable ??
-    clientFor(mailbox, config, Date.now() + options.windowMs + POST_WINDOW_BUDGET_MS);
+    clientFor(
+      mailbox,
+      config,
+      Date.now() + options.windowMs + POST_WINDOW_BUDGET_MS,
+      options.allowPrivateRemote ?? false,
+    );
   let useIdle = false;
 
   try {
@@ -247,6 +257,7 @@ async function idleAccount(
     mailbox,
     config,
     Date.now() + Math.max(DISCOVERY_BUDGET_MS, options.windowMs + POST_WINDOW_BUDGET_MS),
+    options.allowPrivateRemote ?? false,
   );
   let folders: FolderInfo[] = [];
 
@@ -348,7 +359,7 @@ async function idleAccount(
  * intervalMs. Workers cannot keep a connection alive across invocations, so the
  * window should be shorter than the cron interval.
  */
-async function windowAll(
+export async function windowAll(
   env: Env,
   config: AppConfig,
   options: WindowOptions,
@@ -370,10 +381,15 @@ async function windowAll(
 
   const disabled = await store.getDisabled();
   const tasks = config.mailboxes
-    .filter((mailbox) => !disabled[mailbox.id])
+    .filter((mailbox) => {
+      const record = disabled[mailbox.id];
+      return !record || isDisabledRetryDue(record, now);
+    })
     .map((mailbox) => async (): Promise<MailboxSummary> => {
+      const probing = Boolean(disabled[mailbox.id]);
+      let summary: MailboxSummary;
       try {
-        return await idleAccount(config, mailbox, store, sender, options, now);
+        summary = await idleAccount(config, mailbox, store, sender, options, now, probing);
       } catch (error) {
         const message = telegramErrorForLog(error, config.telegramToken);
         console.error(
@@ -383,8 +399,12 @@ async function windowAll(
             error: message,
           }),
         );
-        return { email: mailbox.email, folders: [], error: message };
+        summary = { email: mailbox.email, folders: [], error: message };
       }
+      if (probing) {
+        await settleMailboxProbe(store, mailbox, summary);
+      }
+      return summary;
     },
   );
 
@@ -413,6 +433,7 @@ export async function idleAll(
     mode: 'idle',
     windowMs,
     intervalMs: FALLBACK_POLL_INTERVAL_MS,
+    allowPrivateRemote: options.allowPrivateRemote ?? false,
   });
 }
 
